@@ -1,0 +1,430 @@
+# Backend stack: API gateway (Kong) + Identity & Access, Collections, Delinquency and Communications services.
+# Clients (the web BFF, the future mobile app) call the GATEWAY on http://localhost:8080/v1/{iam,collections,delinquency}/... ; see gateway/README.md.
+#
+#   cp .env.example .env     # point the *_DATABASE_URL values at your PostgreSQL, set JWT_SECRET_KEY
+#   docker compose up -d --build
+#
+# NOT in Docker, on purpose:
+#   * PostgreSQL runs OUTSIDE (your existing `bank-cms` server). Containers reach it through host.docker.internal.
+#   * The frontend runs separately (`cd frontend && npm run dev`) with GATEWAY_BASE_URL=http://localhost:8080 (see frontend/.env.example).
+#   * Communications uses its existing direct BFF: COMMUNICATION_API_BASE_URL=http://localhost:8003.
+#
+# One-time database preparation is still yours (roles, schemas, banking seed, IAM catalog); see each service's README.
+# Communications has a separate one-shot migration job before its API/worker start.
+# Containers apply migrations on start for IAM and Collections (RUN_MIGRATIONS, default true). The Delinquency service never
+# migrates by itself (its design rule), so after the first `up` run, once:
+#   docker compose run --rm --no-deps delinquency-service python -m alembic upgrade head
+#   docker compose run --rm --no-deps delinquency-service python -m app.cli sync 2026-11-06     # the seed run's as-of date
+# Policy & Strategy: containers apply its migrations on start (RUN_MIGRATIONS). Collections consumes it only when POLICY_SERVICE_MODE is
+# advisory/enforced (default off = unchanged behaviour). Add svc-policy-strategy-service to IAM_SERVICE_SUBJECTS (see .env.example).
+# First-time bootstrap, after `up`: create the Super Administrator (credentials are e-mailed via SES), then manage data seeding from the web UI:
+#   docker compose run --rm --no-deps seed-admin-service python -m seed.cli identity superadmin --email you@example.com
+# Demo users / permissions can still be seeded on the host:  cd data_seed && python -m seed.cli identity seed --demo-users
+#
+# Health: IAM :8000/api/v1/health/ready   Collections :8100/api/v1/health/ready   Delinquency :8002/ready
+#         Communications :8003/api/v1/health/ready   Policy & Strategy :8004/api/v1/health/ready
+#
+# DEVELOPMENT ONLY: plain HTTP, shared JWT secret from .env. Never use these settings in production.
+
+name: bank-cms
+
+x-common: &common
+  restart: unless-stopped
+  extra_hosts:
+    - "host.docker.internal:host-gateway" # reaches the host's PostgreSQL on Linux as well as Docker Desktop
+
+# uvicorn trusts X-Forwarded-For from these peers so audit logs record the real client, not the gateway.
+# "*" is a development convenience (backends are reachable only from the gateway and loopback); restrict it in production.
+x-forwarded: &forwarded
+  FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-*}
+
+# Shared sandbox configuration; runtime containers never receive migration credentials.
+x-communication-environment: &communication-environment
+  <<: *forwarded
+  APP_ENV: ${APP_ENV:-development}
+  DATABASE_URL: ${COMMUNICATION_DATABASE_URL:?set COMMUNICATION_DATABASE_URL in .env (host.docker.internal, runtime role)}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (32+ characters)}
+  CONTENT_ENCRYPTION_KEY: ${COMMUNICATION_CONTENT_ENCRYPTION_KEY:?set COMMUNICATION_CONTENT_ENCRYPTION_KEY in .env (stable Fernet key)}
+  WEBHOOK_SECRET: ${COMMUNICATION_WEBHOOK_SECRET:?set COMMUNICATION_WEBHOOK_SECRET in .env (32+ random characters)}
+  IAM_BASE_URL: http://identity-access-service:8000
+  COLLECTIONS_BASE_URL: http://collections-service:8100
+  SERVICE_SUBJECT: svc-communication-service
+  EVENT_SERVICE_SUBJECTS: ${COMMUNICATION_EVENT_SERVICE_SUBJECTS:-[]}
+  PROVIDER_MODE: sandbox
+  SMS_PROVIDER: sandbox
+  EMAIL_PROVIDER: sandbox
+  POLICY_VERSION: ${COMMUNICATION_POLICY_VERSION:-COMMUNICATION-DEV-1}
+  BUSINESS_TIMEZONE: ${BUSINESS_TIMEZONE:-Asia/Karachi}
+  CONTACT_START_HOUR: ${COMMUNICATION_CONTACT_START_HOUR:-9}
+  CONTACT_END_HOUR: ${COMMUNICATION_CONTACT_END_HOUR:-18}
+  CONTACT_DAYS: ${COMMUNICATION_CONTACT_DAYS:-[0,1,2,3,4]}
+  HOLIDAYS: ${COMMUNICATION_HOLIDAYS:-[]}
+  MAX_CONTACTS_PER_DAY: ${COMMUNICATION_MAX_CONTACTS_PER_DAY:-3}
+  MIN_CONTACT_INTERVAL_SECONDS: ${COMMUNICATION_MIN_CONTACT_INTERVAL_SECONDS:-3600}
+  MAX_ATTEMPTS: ${COMMUNICATION_MAX_ATTEMPTS:-3}
+  RETRY_BASE_SECONDS: ${COMMUNICATION_RETRY_BASE_SECONDS:-60}
+  LEASE_SECONDS: ${COMMUNICATION_LEASE_SECONDS:-120}
+  MAKER_CHECKER: "true"
+  OPT_OUT_KEYWORDS: ${COMMUNICATION_OPT_OUT_KEYWORDS:-["STOP","UNSUBSCRIBE"]}
+  SANDBOX_FAILURE: ${COMMUNICATION_SANDBOX_FAILURE:-none}
+  HELP_REFERENCE: ${COMMUNICATION_HELP_REFERENCE:-Development sandbox support}
+
+services:
+  identity-access-service:
+    <<: *common
+    build: ./services/identity-access-service
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${IAM_PORT:-8000}:8000"
+    environment:
+      <<: *forwarded
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${IAM_DATABASE_URL:?set IAM_DATABASE_URL in .env (host.docker.internal, runtime role)}
+      MIGRATION_DATABASE_URL: ${IAM_MIGRATION_DATABASE_URL:-}
+      DATABASE_SCHEMA: iam
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (32+ characters)}
+      ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-3600}
+      # Service identities allowed to call /authorization/check
+      SERVICE_SUBJECTS: ${IAM_SERVICE_SUBJECTS:-svc-collections-service,svc-delinquency-service,svc-communication-service,svc-policy-strategy-service}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+    command:
+      - sh
+      - -c
+      - |
+        if [ "$${RUN_MIGRATIONS}" = "true" ]; then python -m alembic upgrade head; fi
+        exec uvicorn app.main:factory --factory --host 0.0.0.0 --port 8000 --no-server-header
+
+  collections-service:
+    <<: *common
+    build: ./services/collections-service
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${COLLECTIONS_PORT:-8100}:8100"
+    depends_on:
+      identity-access-service:
+        condition: service_healthy
+    environment:
+      <<: *forwarded
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${COLLECTIONS_DATABASE_URL:?set COLLECTIONS_DATABASE_URL in .env (host.docker.internal, runtime role)}
+      MIGRATION_DATABASE_URL: ${COLLECTIONS_MIGRATION_DATABASE_URL:-}
+      DATABASE_SCHEMA: collections
+      # Upstream banking tables (read-only). Defaults to the runtime URL above if left empty.
+      BANKING_DATABASE_URL: ${COLLECTIONS_BANKING_DATABASE_URL:-}
+      BANKING_SCHEMA: ${BANKING_SCHEMA:-public}
+      BANKING_RUN_ID: ${BANKING_RUN_ID:-}
+      IAM_BASE_URL: http://identity-access-service:8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (32+ characters)}
+      SERVICE_SUBJECT: svc-collections-service
+      COMMUNICATION_SERVICE_SUBJECTS: ${COLLECTIONS_COMMUNICATION_SERVICE_SUBJECTS:-svc-communication-service}
+      # Kafka integration demo (profile "demo"): empty = unchanged. See services/integration-service/README.md
+      INTEGRATION_SERVICE_SUBJECTS: ${COLLECTIONS_INTEGRATION_SERVICE_SUBJECTS:-}
+      DELINQUENCY_SERVICE_BASE_URL: ${COLLECTIONS_DELINQUENCY_SERVICE_BASE_URL:-}
+      # Policy & Strategy integration: off (default, unchanged) | advisory | enforced (fails closed). See services/collections-service/README.md
+      POLICY_SERVICE_MODE: ${COLLECTIONS_POLICY_SERVICE_MODE:-off}
+      DEMO_PAYMENTS_ENABLED: ${COLLECTIONS_DEMO_PAYMENTS_ENABLED:-false}
+      # Demo only: with demo payments on, post the receipt to the simulated bank so every state follows (empty = Collections-only receipt).
+      SIMULATOR_SERVICE_BASE_URL: ${COLLECTIONS_SIMULATOR_SERVICE_BASE_URL:-}
+      # false (default here) = every new case goes to its team's supervisor, who assigns an agent. true = a case at/after AUTO_ASSIGN_MIN_DPD is given to an agent automatically.
+      AUTO_ASSIGN_ENABLED: ${AUTO_ASSIGN_ENABLED:-false}
+      AUTO_ASSIGN_MIN_DPD: ${AUTO_ASSIGN_MIN_DPD:-8}
+      POLICY_SERVICE_BASE_URL: http://policy-strategy-service:8004
+      POLICY_LEGACY_FALLBACK: ${COLLECTIONS_POLICY_LEGACY_FALLBACK:-false}
+      BUSINESS_TIMEZONE: ${BUSINESS_TIMEZONE:-Asia/Karachi}
+      BUSINESS_DATE_MODE: ${BUSINESS_DATE_MODE:-seed_run}
+      BUSINESS_AS_OF_DATE: ${BUSINESS_AS_OF_DATE:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+      # Optional first-run convenience: install the DEV routing rules and ingest banking events into cases.
+      COLLECTIONS_BOOTSTRAP: ${COLLECTIONS_BOOTSTRAP:-false}
+    command:
+      - sh
+      - -c
+      - |
+        if [ "$${RUN_MIGRATIONS}" = "true" ]; then python -m alembic upgrade head; fi
+        if [ "$${COLLECTIONS_BOOTSTRAP}" = "true" ]; then
+          python -m app.cli routing seed-dev && python -m app.cli events poll || echo "bootstrap failed (continuing)"
+        fi
+        exec uvicorn app.main:factory --factory --host 0.0.0.0 --port 8100 --no-server-header
+
+  policy-strategy-service:
+    <<: *common
+    build: ./services/policy-strategy-service
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${POLICY_STRATEGY_PORT:-8004}:8004"
+    depends_on:
+      identity-access-service:
+        condition: service_healthy
+    environment:
+      <<: *forwarded
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${POLICY_STRATEGY_DATABASE_URL:?set POLICY_STRATEGY_DATABASE_URL in .env (host.docker.internal, runtime role)}
+      MIGRATION_DATABASE_URL: ${POLICY_STRATEGY_MIGRATION_DATABASE_URL:-}
+      DATABASE_SCHEMA: policy_strategy
+      IAM_BASE_URL: http://identity-access-service:8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (32+ characters)}
+      SERVICE_SUBJECT: svc-policy-strategy-service
+      # Service identities allowed to call /api/internal/v1/** (never routed by the gateway)
+      INTERNAL_SERVICE_SUBJECTS: ${POLICY_STRATEGY_INTERNAL_SUBJECTS:-svc-collections-service}
+      BUSINESS_TIMEZONE: ${BUSINESS_TIMEZONE:-Asia/Karachi}
+      # Development only: the demo's business date (banking run date) can lag the real calendar; policies cannot start in the past, so author
+      # them with mode=fixed on the run date, then go back to system. Production refuses anything but system.
+      BUSINESS_DATE_MODE: ${POLICY_STRATEGY_BUSINESS_DATE_MODE:-system}
+      BUSINESS_AS_OF_DATE: ${POLICY_STRATEGY_BUSINESS_AS_OF_DATE:-}
+      ALLOW_SYNTHETIC_FIXTURES: ${POLICY_STRATEGY_ALLOW_SYNTHETIC_FIXTURES:-false}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+    command:
+      - sh
+      - -c
+      - |
+        if [ "$${RUN_MIGRATIONS}" = "true" ]; then python -m alembic upgrade head; fi
+        exec uvicorn app.main:factory --factory --host 0.0.0.0 --port 8004 --no-server-header
+
+  delinquency-service:
+    <<: *common
+    build: ./services/delinquency-service
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${DELINQUENCY_PORT:-8002}:8002"
+    depends_on:
+      identity-access-service:
+        condition: service_healthy
+    environment:
+      <<: *forwarded
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${DELINQUENCY_DATABASE_URL:?set DELINQUENCY_DATABASE_URL in .env (host.docker.internal, runtime role)}
+      BANKING_DATABASE_URL: ${DELINQUENCY_BANKING_DATABASE_URL:?set DELINQUENCY_BANKING_DATABASE_URL in .env (read-only role)}
+      BANKING_SCHEMA: ${BANKING_SCHEMA:-public}
+      BANKING_RUN_ID: ${BANKING_RUN_ID:?set BANKING_RUN_ID in .env (the loaded data_seed run)}
+      MODE: ${DELINQUENCY_MODE:-calculated}
+      SOURCE_SYSTEM: ${DELINQUENCY_SOURCE_SYSTEM:-SYNTHETIC_BANKING}
+      IAM_BASE_URL: http://identity-access-service:8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (32+ characters)}
+      SERVICE_SUBJECT: svc-delinquency-service
+      INTERNAL_IDENTITIES: ${DELINQUENCY_INTERNAL_IDENTITIES:?set DELINQUENCY_INTERNAL_IDENTITIES in .env (see .env.example)}
+      POLICY_VERSION: ${DELINQUENCY_POLICY_VERSION:-SYN-POLICY-v1}
+
+  # Seed-admin: powers the super-admin "Data seeding" page and the `superadmin create` bootstrap command (see data_seed/README.md).
+  # The frontend calls it server-side (SEED_ADMIN_API_BASE_URL, default http://localhost:8005); it is not routed through the gateway.
+  # Job requests are refused unless APP_ENV is development/test.
+  seed-admin-service:
+    <<: *common
+    build:
+      context: .
+      dockerfile: data_seed/Dockerfile
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${SEED_ADMIN_PORT:-8005}:8005"
+    depends_on:
+      identity-access-service:
+        condition: service_healthy
+    environment:
+      <<: *forwarded
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${SEED_DATABASE_URL:-} # banking schema owner role used by the seeder (NOT a service runtime role)
+      IAM_DATABASE_URL: ${IAM_DATABASE_URL:?set IAM_DATABASE_URL in .env}
+      POLICY_STRATEGY_DATABASE_URL: ${POLICY_STRATEGY_DATABASE_URL:?set POLICY_STRATEGY_DATABASE_URL in .env}
+      SEED_ADMIN_IAM_BASE_URL: http://identity-access-service:8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (32+ characters)}
+      SUPERADMIN_LOGIN_URL: ${SUPERADMIN_LOGIN_URL:-http://localhost:3000/login}
+      AWS_SES_USERNAME: ${AWS_SES_USERNAME:-}
+      AWS_SES_PASSWORD: ${AWS_SES_PASSWORD:-}
+      AWS_SES_FROM_EMAIL: ${AWS_SES_FROM_EMAIL:-}
+      AWS_SES_REGION: ${AWS_SES_REGION:-us-east-1}
+      # Used by the "Sync delinquency" and "Create collection cases" steps of the Data seeding page. Each job gets a clean environment built
+      # from these (the service's own runtime roles), never the seeder's owner credentials.
+      BANKING_SCHEMA: ${BANKING_SCHEMA:-public}
+      BANKING_RUN_ID: ${BANKING_RUN_ID:-}
+      DELINQUENCY_DATABASE_URL: ${DELINQUENCY_DATABASE_URL:-}
+      DELINQUENCY_BANKING_DATABASE_URL: ${DELINQUENCY_BANKING_DATABASE_URL:-}
+      DELINQUENCY_INTERNAL_IDENTITIES: ${DELINQUENCY_INTERNAL_IDENTITIES:-}
+      COLLECTIONS_DATABASE_URL: ${COLLECTIONS_DATABASE_URL:-}
+      COLLECTIONS_BANKING_DATABASE_URL: ${COLLECTIONS_BANKING_DATABASE_URL:-}
+      BUSINESS_DATE_MODE: ${BUSINESS_DATE_MODE:-seed_run}
+      BUSINESS_TIMEZONE: ${BUSINESS_TIMEZONE:-Asia/Karachi}
+
+  # One-shot DDL job: only this container gets the Communications migration-role credentials.
+  communication-migrate:
+    <<: *common
+    restart: "no"
+    build: ./services/communication-service
+    image: bank-cms-communication-service:local
+    environment:
+      <<: *communication-environment
+      DATABASE_URL: ${COMMUNICATION_MIGRATION_DATABASE_URL:?set COMMUNICATION_MIGRATION_DATABASE_URL in .env (migration role)}
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+
+  communication-service:
+    <<: *common
+    build: ./services/communication-service
+    image: bank-cms-communication-service:local
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${COMMUNICATION_PORT:-8003}:8003"
+    environment:
+      <<: *communication-environment
+    depends_on:
+      communication-migrate:
+        condition: service_completed_successfully
+      identity-access-service:
+        condition: service_healthy
+      collections-service:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/api/v1/health/ready', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 10
+
+  communication-worker:
+    <<: *common
+    build: ./services/communication-service
+    image: bank-cms-communication-service:local
+    environment:
+      <<: *communication-environment
+    command: ["python", "-m", "app.cli", "worker"]
+    depends_on:
+      communication-service:
+        condition: service_healthy
+
+  # ------------------------------------------------------------------------------------------------------------------------
+  # API gateway: the single client entry point (web BFF and mobile). See api-gateway-plan.md and gateway/README.md.
+  # ───────────────────────────── Banking-simulator + Kafka integration demo (opt-in: `docker compose --profile demo up -d --build`) ─────────────
+  # DEVELOPMENT / DEMO ONLY. Nothing above depends on these services.
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    profiles: ["demo"]
+    restart: unless-stopped
+    command: >
+      redpanda start --mode dev-container --smp 1 --memory 512M --overprovisioned --node-id 0
+      --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      --advertise-kafka-addr internal://redpanda:9092,external://localhost:${KAFKA_EXTERNAL_PORT:-19092}
+    ports:
+      - "127.0.0.1:${KAFKA_EXTERNAL_PORT:-19092}:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data # offsets + topics survive restarts
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  banking-simulator-service:
+    <<: *common
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: services/banking-simulator-service/Dockerfile
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${SIMULATOR_PORT:-8006}:8006"
+    depends_on:
+      identity-access-service:
+        condition: service_healthy
+    environment:
+      <<: *forwarded
+      APP_ENV: ${APP_ENV:-development}
+      SIMULATOR_DATABASE_URL: ${SIMULATOR_DATABASE_URL:-}
+      SIMULATOR_MIGRATION_DATABASE_URL: ${SIMULATOR_MIGRATION_DATABASE_URL:-}
+      BANKING_RUN_ID: ${BANKING_RUN_ID:-}
+      IAM_BASE_URL: http://identity-access-service:8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      SIMULATOR_INTERNAL_SUBJECTS: ${SIMULATOR_INTERNAL_SUBJECTS:-svc-collections-service} # service identities allowed to post demo receipts
+      SIMULATOR_AUTO_ADVANCE_SECONDS: ${SIMULATOR_AUTO_ADVANCE_SECONDS:-0} # >0 = scheduled mode: one simulated day per N seconds
+      AUTO_ASSIGN_ENABLED: ${AUTO_ASSIGN_ENABLED:-false} # only words the overdue preview; Collections decides (same variable)
+      AUTO_ASSIGN_MIN_DPD: ${AUTO_ASSIGN_MIN_DPD:-8}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+
+  integration-service:
+    <<: *common
+    profiles: ["demo"]
+    build: ./services/integration-service
+    ports:
+      - "${SERVICES_BIND:-127.0.0.1}:${INTEGRATION_PORT:-8007}:8007"
+    depends_on:
+      identity-access-service:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    environment: &integration-env
+      <<: *forwarded
+      APP_ENV: ${APP_ENV:-development}
+      INTEGRATION_DATABASE_URL: ${INTEGRATION_DATABASE_URL:-}
+      INTEGRATION_MIGRATION_DATABASE_URL: ${INTEGRATION_MIGRATION_DATABASE_URL:-}
+      INTEGRATION_BANKING_DATABASE_URL: ${INTEGRATION_BANKING_DATABASE_URL:-}
+      BANKING_SCHEMA: ${BANKING_SCHEMA:-public}
+      BANKING_RUN_ID: ${BANKING_RUN_ID:-}
+      IAM_BASE_URL: http://identity-access-service:8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      DELINQUENCY_BASE_URL: http://delinquency-service:8002
+      COLLECTIONS_BASE_URL: http://collections-service:8100
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+
+  # Pipeline workers (same image): banking outbox relay, Delinquency bridge, Delinquency-outbox relay, Collections bridge, scheduled evaluation.
+  integration-worker:
+    <<: *common
+    profiles: ["demo"]
+    build: ./services/integration-service
+    command: ["python", "-m", "app.worker"]
+    healthcheck:
+      disable: true
+    depends_on:
+      integration-service:
+        condition: service_healthy
+      delinquency-service:
+        condition: service_healthy
+      collections-service:
+        condition: service_healthy
+    environment:
+      <<: *integration-env
+      INTEGRATION_ROLES: ${INTEGRATION_ROLES:-all}
+
+  gateway:
+    image: kong:3.9
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-8080}:8000"
+    environment:
+      KONG_DATABASE: "off"
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: "off" # no admin API at all
+      KONG_STATUS_LISTEN: 0.0.0.0:8100 # Prometheus /metrics + status; internal network only (not published)
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-notice}
+      # Docker can assign a different IP when a backend container is recreated.
+      # Refresh DNS promptly and do not forward to expired addresses while resolving.
+      KONG_DNS_VALID_TTL: ${GATEWAY_DNS_VALID_TTL:-1}
+      KONG_DNS_STALE_TTL: ${GATEWAY_DNS_STALE_TTL:-0}
+      KONG_DNS_NOT_FOUND_TTL: ${GATEWAY_DNS_NOT_FOUND_TTL:-1}
+      # The web BFF forwards the real browser IP in X-Forwarded-For. Kong honours it ONLY from these peers, so per-IP limits (sign-in) apply to the
+      # real client instead of to the one BFF address. Dev default = private ranges; production: set to the BFF's address only.
+      KONG_TRUSTED_IPS: ${GATEWAY_TRUSTED_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      KONG_REAL_IP_HEADER: X-Forwarded-For
+      KONG_REAL_IP_RECURSIVE: "on"
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (32+ characters)} # injected into the rendered config at start
+    entrypoint: ["/bin/sh", "/gateway/entrypoint.sh"] # renders the template (secret from env) then starts Kong
+    volumes:
+      - ./gateway/kong.template.yml:/kong/kong.template.yml:ro
+      - ./gateway/entrypoint.sh:/gateway/entrypoint.sh:ro
+    depends_on:
+      identity-access-service:
+        condition: service_healthy
+      collections-service:
+        condition: service_healthy
+      delinquency-service:
+        condition: service_healthy
+      policy-strategy-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  redpanda-data:
