@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "event_id": "10000000-0000-4000-8000-000000000004",
+  "event_type": "DELINQUENCY_CURED",
+  "account_id": "20000000-0000-4000-8000-000000000001",
+  "source_context": "calculated:SYNTHETIC_BANKING:small-n100-seed42-20261106",
+  "source_system": "DELINQUENCY_SERVICE",
+  "account_sequence": 4,
+  "effective_at": "2026-12-06T23:59:59.999999+05:00",
+  "recorded_at": "2026-12-06T23:59:59.999999+05:00",
+  "correlation_id": "example-correlation",
+  "previous_dpd": 61,
+  "previous_bucket": "DPD_61_90",
+  "current": {
+    "account_id": "20000000-0000-4000-8000-000000000001",
+    "customer_id": "30000000-0000-4000-8000-000000000001",
+    "customer_ref": "CUST-SYN-EXAMPLE",
+    "product": "PERSONAL_LOAN",
+    "branch": "SYN-BRANCH",
+    "risk_band": "LOW",
+    "currency": "PKR",
+    "resource": {
+      "portfolio_id": "PF-PERSONAL-LOAN"
+    },
+    "dpd": 0,
+    "bucket": "CURRENT",
+    "overdue_amount": "0.00",
+    "overdue_obligation_count": 0,
+    "oldest_unpaid_due_date": null,
+    "delinquency_start_date": null,
+    "effective_date": "2026-12-06",
+    "source_system": "SYNTHETIC_BANKING",
+    "policy_version": "SYN-POLICY-v1",
+    "is_collection_eligible": false,
+    "upstream_overdue_amount": null,
+    "overdue_difference": null
+  }
+}

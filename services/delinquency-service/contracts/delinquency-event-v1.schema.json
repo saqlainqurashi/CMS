@@ -1,0 +1,271 @@
+{
+  "$defs": {
+    "Snapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "account_id": {
+          "format": "uuid",
+          "title": "Account Id",
+          "type": "string"
+        },
+        "customer_id": {
+          "format": "uuid",
+          "title": "Customer Id",
+          "type": "string"
+        },
+        "customer_ref": {
+          "title": "Customer Ref",
+          "type": "string"
+        },
+        "product": {
+          "title": "Product",
+          "type": "string"
+        },
+        "branch": {
+          "title": "Branch",
+          "type": "string"
+        },
+        "risk_band": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Risk Band"
+        },
+        "currency": {
+          "default": "PKR",
+          "title": "Currency",
+          "type": "string"
+        },
+        "resource": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Resource",
+          "type": "object"
+        },
+        "dpd": {
+          "minimum": 0,
+          "title": "Dpd",
+          "type": "integer"
+        },
+        "bucket": {
+          "enum": [
+            "CURRENT",
+            "DPD_1_30",
+            "DPD_31_60",
+            "DPD_61_90",
+            "DPD_90_PLUS"
+          ],
+          "title": "Bucket",
+          "type": "string"
+        },
+        "overdue_amount": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Overdue Amount"
+        },
+        "overdue_obligation_count": {
+          "minimum": 0,
+          "title": "Overdue Obligation Count",
+          "type": "integer"
+        },
+        "oldest_unpaid_due_date": {
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Oldest Unpaid Due Date"
+        },
+        "delinquency_start_date": {
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Delinquency Start Date"
+        },
+        "effective_date": {
+          "format": "date",
+          "title": "Effective Date",
+          "type": "string"
+        },
+        "source_system": {
+          "title": "Source System",
+          "type": "string"
+        },
+        "policy_version": {
+          "title": "Policy Version",
+          "type": "string"
+        },
+        "is_collection_eligible": {
+          "title": "Is Collection Eligible",
+          "type": "boolean"
+        },
+        "upstream_overdue_amount": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upstream Overdue Amount"
+        },
+        "overdue_difference": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Overdue Difference"
+        }
+      },
+      "required": [
+        "account_id",
+        "customer_id",
+        "customer_ref",
+        "product",
+        "branch",
+        "risk_band",
+        "resource",
+        "dpd",
+        "bucket",
+        "overdue_amount",
+        "overdue_obligation_count",
+        "oldest_unpaid_due_date",
+        "effective_date",
+        "source_system",
+        "policy_version",
+        "is_collection_eligible"
+      ],
+      "title": "Snapshot",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "event_id": {
+      "format": "uuid",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "event_type": {
+      "enum": [
+        "ACCOUNT_DELINQUENT",
+        "DELINQUENCY_BUCKET_CHANGED",
+        "DELINQUENCY_CURED",
+        "DELINQUENCY_UPDATED"
+      ],
+      "title": "Event Type",
+      "type": "string"
+    },
+    "account_id": {
+      "format": "uuid",
+      "title": "Account Id",
+      "type": "string"
+    },
+    "source_context": {
+      "title": "Source Context",
+      "type": "string"
+    },
+    "source_system": {
+      "const": "DELINQUENCY_SERVICE",
+      "default": "DELINQUENCY_SERVICE",
+      "title": "Source System",
+      "type": "string"
+    },
+    "account_sequence": {
+      "minimum": 1,
+      "title": "Account Sequence",
+      "type": "integer"
+    },
+    "effective_at": {
+      "format": "date-time",
+      "title": "Effective At",
+      "type": "string"
+    },
+    "recorded_at": {
+      "format": "date-time",
+      "title": "Recorded At",
+      "type": "string"
+    },
+    "correlation_id": {
+      "title": "Correlation Id",
+      "type": "string"
+    },
+    "previous_dpd": {
+      "minimum": 0,
+      "title": "Previous Dpd",
+      "type": "integer"
+    },
+    "previous_bucket": {
+      "enum": [
+        "CURRENT",
+        "DPD_1_30",
+        "DPD_31_60",
+        "DPD_61_90",
+        "DPD_90_PLUS"
+      ],
+      "title": "Previous Bucket",
+      "type": "string"
+    },
+    "current": {
+      "$ref": "#/$defs/Snapshot"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "account_id",
+    "source_context",
+    "account_sequence",
+    "effective_at",
+    "recorded_at",
+    "correlation_id",
+    "previous_dpd",
+    "previous_bucket",
+    "current"
+  ],
+  "title": "DelinquencyEvent",
+  "type": "object"
+}

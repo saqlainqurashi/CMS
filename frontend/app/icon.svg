@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="8" y1="36" x2="34" y2="58">
+      <stop offset="0" stop-color="#1b3b8f"/><stop offset="0.7" stop-color="#f07e2e"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#fff"/>
+  <path d="M8.82 38.21A24 24 0 0 0 45.77 51.66" fill="none" stroke="url(#g)" stroke-width="7"/>
+  <path d="M8.82 38.21A24 24 0 0 1 53.75 21.86" fill="none" stroke="#1b3b8f" stroke-width="7"/>
+  <polygon points="58.82,32.73 61,18.48 46.5,25.24" fill="#1b3b8f"/>
+  <g fill="#1b3b8f">
+    <polygon points="32,17.5 44.5,24.5 19.5,24.5"/><rect x="20" y="26" width="24" height="2.6" rx="0.6"/>
+    <rect x="22.2" y="30.4" width="3.6" height="10.6" rx="0.5"/><rect x="30.2" y="30.4" width="3.6" height="10.6" rx="0.5"/>
+    <rect x="38.2" y="30.4" width="3.6" height="10.6" rx="0.5"/><rect x="19" y="43" width="26" height="3.2" rx="0.8"/>
+  </g>
+  <circle cx="47.5" cy="43.5" r="7.2" fill="#f07e2e" stroke="#fff" stroke-width="2.4"/>
+  <path d="M44 43.6l2.6 2.7 4.8-5.5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

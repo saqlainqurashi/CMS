@@ -1,0 +1,33 @@
+[project]
+name = "integration-service"
+version = "0.1.0"
+description = "Integration layer: committed banking facts -> Kafka -> Delinquency -> Kafka -> Collections (development adapter for the banking simulator)"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "sqlalchemy>=2.0",
+  "psycopg[binary]>=3.2",
+  "alembic>=1.13",
+  "pydantic>=2.6",
+  "pydantic-settings>=2.3",
+  "pyjwt>=2.8",
+  "httpx>=0.27",
+  "confluent-kafka>=2.5",
+  "tzdata",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["e2e: full-stack end-to-end (real services, Kafka, PostgreSQL)", "db: needs the disposable PostgreSQL test database", "kafka: needs a real Kafka-compatible broker (KAFKA_TEST_BOOTSTRAP)"]
+
+[tool.ruff]
+line-length = 135
+target-version = "py311"

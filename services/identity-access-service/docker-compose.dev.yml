@@ -1,0 +1,16 @@
+# Local development ONLY. Nothing here is suitable for production (throwaway secret, plain HTTP).
+# Usage (from this directory):   docker compose -f docker-compose.dev.yml up --build
+#
+# PostgreSQL is NOT started here: the project's existing `bank-cms` server is used. From inside a container the host's
+# PostgreSQL is reachable as host.docker.internal (change DATABASE_URL below if your database runs as a Compose service,
+# then use that service name instead of `localhost`).
+services:
+  identity-access-service:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      APP_ENV: development
+      DATABASE_URL: ${IAM_DOCKER_DATABASE_URL:?set IAM_DOCKER_DATABASE_URL, e.g. postgresql+psycopg://iam_user:...@host.docker.internal:5432/bank-cms}
+      DATABASE_SCHEMA: iam
+      JWT_SECRET_KEY: dev-only-secret-change-me-0123456789abcdef   # development only
+      SERVICE_SUBJECTS: svc-policy-service,svc-collections-service

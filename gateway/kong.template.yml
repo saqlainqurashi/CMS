@@ -1,0 +1,183 @@
+# API gateway (Kong OSS, DB-less). Single public entry point for the web BFF and the mobile app.
+#
+#  * The route regexes ARE the allow-list: a path/method that no route matches is answered 404 by the gateway and never reaches a service.
+#    That is how /docs, /openapi.json, IAM's authorization/check, Collections' ingestion counters and every Delinquency "internal/**"
+#    endpoint stay private.
+#  * The gateway authenticates early (JWT signature + expiry + issuer) but does NOT authorize: IAM and each service remain authoritative,
+#    and the Authorization header is passed through unchanged.
+#  * The shared HS256 secret is NOT stored here: gateway/entrypoint.sh renders this template at container start, substituting __JWT_SECRET_KEY__
+#    from the JWT_SECRET_KEY environment variable (Kong cannot dereference vault references inside JWT credentials).
+#  * Public path scheme:  /v1/iam/** -> IAM /api/v1/**,  /v1/collections/** -> Collections /api/v1/**,
+#                         /v1/delinquency/** -> Delinquency /api/v1/delinquency/**,
+#                         /v1/policy-strategy/** -> Policy & Strategy /api/v1/** (policies, strategies, simulations, reference ONLY; /api/internal/** is never routed)
+# See api-gateway-plan.md and gateway/README.md.
+
+_format_version: "3.0"
+_transform: true
+
+consumers:
+  - username: bank-cms-iam
+    jwt_secrets:
+      - key: bank-cms-iam              # matches the `iss` claim of IAM-issued tokens
+        algorithm: HS256
+        secret: "__JWT_SECRET_KEY__"       # replaced at container start by gateway/entrypoint.sh
+
+# ---------------------------------------------------------------------------------------------------- global controls
+plugins:
+  - name: correlation-id               # X-Request-ID generated when absent, forwarded to services, echoed to the client
+    config: { header_name: X-Request-ID, generator: uuid, echo_downstream: true }
+  - name: request-size-limiting
+    config: { allowed_payload_size: 1, size_unit: megabytes, require_content_length: false }
+  - name: prometheus
+    config: { per_consumer: false, status_code_metrics: true, latency_metrics: true }
+  - name: cors                         # browsers normally go through the Next.js BFF (same origin); this serves direct web clients only
+    config:
+      origins: ["http://localhost:3000", "http://localhost:3100"]
+      methods: [GET, POST, PATCH, DELETE, OPTIONS]
+      headers: [Authorization, Content-Type, X-Request-ID]
+      exposed_headers: [X-Request-ID]
+      credentials: false
+      max_age: 3600
+
+services:
+  # ------------------------------------------------------------------------------------------------------- gateway
+  - name: gateway-self
+    url: http://127.0.0.1:1               # never contacted: request-termination answers
+    routes:
+      - name: healthz
+        paths: ["/healthz"]
+        methods: [GET]
+        plugins:
+          - name: request-termination
+            config: { status_code: 200, content_type: application/json, body: '{"status":"ok"}' }
+
+  # ------------------------------------------------------------------------------------------------------------ IAM
+  - name: iam
+    url: http://identity-access-service:8000
+    connect_timeout: 3000
+    read_timeout: 30000
+    write_timeout: 30000
+    retries: 0                            # never replay a POST
+    routes:
+      - name: iam-login                   # the only unauthenticated business route; strictly throttled
+        paths: ['~/v1/iam/auth/login$']
+        methods: [POST]
+        strip_path: false
+        plugins:
+          - name: rate-limiting
+            config: { minute: 10, limit_by: ip, policy: local, error_message: "Too many sign-in attempts. Try again shortly." }
+          - name: request-transformer
+            config: { replace: { uri: /api/v1/auth/login } }
+      - name: iam-health
+        paths: ['~/v1/iam/health/ready$']
+        methods: [GET]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: /api/v1/health/ready } }
+      - name: iam-protected               # IAM resources the clients use. NOT routed: authorization/check (service-to-service), docs, openapi
+        paths: ['~/v1/iam/(?<rest>(me|users|roles|permissions|teams|scopes|access-requests|audit-logs)(/[A-Za-z0-9_\-/]*)?)$']
+        methods: [GET, POST, PATCH, DELETE, OPTIONS]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: "/api/v1/$(uri_captures.rest)" } }
+          - name: jwt
+            config: { key_claim_name: iss, claims_to_verify: [exp], maximum_expiration: 86400, run_on_preflight: false }
+          - name: rate-limiting
+            config: { minute: 300, limit_by: header, header_name: authorization, policy: local }
+
+  # ---------------------------------------------------------------------------------------------------- Collections
+  - name: collections
+    url: http://collections-service:8100
+    connect_timeout: 3000
+    read_timeout: 30000
+    write_timeout: 30000
+    retries: 0
+    routes:
+      - name: collections-health
+        paths: ['~/v1/collections/health/ready$']
+        methods: [GET]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: /api/v1/health/ready } }
+      - name: collections-protected
+        paths: ['~/v1/collections/(?<rest>(cases|ptps|tasks|dashboard)(/[A-Za-z0-9_\-/]*)?)$']
+        methods: [GET, POST, PATCH, OPTIONS]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: "/api/v1/$(uri_captures.rest)" } }
+          - name: jwt
+            config: { key_claim_name: iss, claims_to_verify: [exp], maximum_expiration: 86400, run_on_preflight: false }
+          - name: rate-limiting
+            config: { minute: 300, limit_by: header, header_name: authorization, policy: local }
+
+  # --------------------------------------------------------------------------------------------------- Delinquency
+  - name: delinquency
+    url: http://delinquency-service:8002
+    connect_timeout: 3000
+    read_timeout: 30000
+    write_timeout: 30000
+    retries: 0
+    routes:
+      - name: delinquency-health
+        paths: ['~/v1/delinquency/health/ready$']
+        methods: [GET]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: /ready } }
+      - name: delinquency-protected       # PUBLIC read APIs only: internal/** (reconcile, ingest, replay, outbox, audit) is never routed
+        paths: ['~/v1/delinquency/(?<rest>(accounts|eligible-accounts|cures|buckets|dashboard)(/[A-Za-z0-9_\-/]*)?)$']
+        methods: [GET, OPTIONS]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: "/api/v1/delinquency/$(uri_captures.rest)" } }
+          - name: jwt
+            config: { key_claim_name: iss, claims_to_verify: [exp], maximum_expiration: 86400, run_on_preflight: false }
+          - name: rate-limiting
+            config: { minute: 300, limit_by: header, header_name: authorization, policy: local }
+
+  # ------------------------------------------------------------------------------------------------- Policy & Strategy
+  - name: policy-strategy
+    url: http://policy-strategy-service:8004
+    connect_timeout: 3000
+    read_timeout: 30000
+    write_timeout: 30000
+    retries: 0
+    routes:
+      - name: policy-strategy-health
+        paths: ['~/v1/policy-strategy/health/ready$']
+        methods: [GET]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: /api/v1/health/ready } }
+      - name: policy-strategy-expensive    # rule evaluation + simulation: stricter per-caller throttle (CPU and a ledger row per call)
+        paths: ['~/v1/policy-strategy/(?<rest>(strategies/evaluate|simulations))$']
+        methods: [POST, OPTIONS]
+        regex_priority: 10
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: "/api/v1/$(uri_captures.rest)" } }
+          - name: jwt
+            config: { key_claim_name: iss, claims_to_verify: [exp], maximum_expiration: 86400, run_on_preflight: false }
+          - name: rate-limiting
+            config: { minute: 60, limit_by: header, header_name: authorization, policy: local }
+          - name: request-size-limiting
+            config: { allowed_payload_size: 256, size_unit: kilobytes, require_content_length: false }
+      - name: policy-strategy-protected    # NOT routed: /api/internal/** (service-to-service), /docs, /openapi.json, health/live
+        paths: ['~/v1/policy-strategy/(?<rest>(policies|strategies|simulations|reference)(/[A-Za-z0-9_\-/]*)?)$']
+        methods: [GET, POST, PATCH, DELETE, OPTIONS]
+        strip_path: false
+        plugins:
+          - name: request-transformer
+            config: { replace: { uri: "/api/v1/$(uri_captures.rest)" } }
+          - name: jwt
+            config: { key_claim_name: iss, claims_to_verify: [exp], maximum_expiration: 86400, run_on_preflight: false }
+          - name: rate-limiting
+            config: { minute: 300, limit_by: header, header_name: authorization, policy: local }

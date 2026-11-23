@@ -1,0 +1,10 @@
+# Connects to the existing PostgreSQL and IAM services using explicit container-reachable URLs in .env.
+services:
+  delinquency-service:
+    build: .
+    ports: ["8002:8002"]
+    env_file: .env
+    environment:
+      IAM_BASE_URL: ${IAM_DOCKER_BASE_URL:-http://host.docker.internal:8000}
+      DATABASE_URL: ${DELINQUENCY_DOCKER_DATABASE_URL:?set container-reachable runtime DB URL}
+      BANKING_DATABASE_URL: ${BANKING_DOCKER_DATABASE_URL:?set container-reachable read-only upstream URL}

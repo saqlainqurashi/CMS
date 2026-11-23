@@ -1,0 +1,18 @@
+# Local development ONLY. Nothing here is suitable for production (throwaway secret, plain HTTP).
+# Usage (from this directory):   docker compose -f docker-compose.dev.yml up --build
+#
+# PostgreSQL and the Identity & Access Service are NOT started here: the project's existing `bank-cms` server and IAM are used.
+# From inside a container the host is reachable as host.docker.internal. The JWT secret must equal IAM's JWT_SECRET_KEY and
+# IAM must list `svc-collections-service` in SERVICE_SUBJECTS.
+services:
+  collections-service:
+    build: .
+    ports: ["8100:8100"]
+    environment:
+      APP_ENV: development
+      DATABASE_URL: ${COLLECTIONS_DOCKER_DATABASE_URL:?set COLLECTIONS_DOCKER_DATABASE_URL, e.g. postgresql+psycopg://collections_user:...@host.docker.internal:5432/bank-cms}
+      DATABASE_SCHEMA: collections
+      BANKING_RUN_ID: ${BANKING_RUN_ID:-}
+      IAM_BASE_URL: ${IAM_DOCKER_BASE_URL:-http://host.docker.internal:8000}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set the same secret IAM uses}
+      BUSINESS_DATE_MODE: seed_run
